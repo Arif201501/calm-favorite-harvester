@@ -121,7 +121,8 @@ def match_prices(markets, insts):
         for outcome, price in zip(outcomes, prices):
             inst = sides.get(outcome.lower())
             if inst:
-                priced.append((inst["symbol"], price, m.get("question", "")))
+                inc = float(inst.get("price_increment") or 0.001)
+                priced.append((inst["symbol"], price, m.get("question", ""), inc))
     return priced
 
 
@@ -155,7 +156,12 @@ def run_once(dry=False):
     exposure = sum(abs(float(p.get("qty", 0))) * float(p.get("avg_cost", 0) or 0)
                    for p in held.values())
     priced = match_prices(gamma_markets(), instruments())
-    price_of = {s: p for s, p, _ in priced}
+    price_of = {s: p for s, p, _, _ in priced}
+    # symbols with a resting order count as held: never double-buy
+    status, open_orders = call("GET", "/v1/orders?status=open&limit=100")
+    for o in open_orders.get("items", []):
+        if o.get("asset_class") == "prediction" and o.get("side") == "buy":
+            held.setdefault(o["symbol"], {"qty": "0", "avg_cost": "0"})
     print(f"equity={equity:.2f} held={len(held)} exposure={exposure:.2f} "
           f"priced={len(priced)}")
 
@@ -177,11 +183,14 @@ def run_once(dry=False):
 
     # entries: favourites in band, cheapest carry first (highest price)
     candidates = sorted(
-        [(s, p, q) for s, p, q in priced
+        [(s, p, q, inc) for s, p, q, inc in priced
          if MIN_PRICE <= p <= MAX_PRICE and s not in held],
         key=lambda t: -t[1])
     budget = equity * PER_MARKET_FRAC
-    for symbol, price, question in candidates:
+    for symbol, price, question, inc in candidates:
+        # limit price rounded up to the instrument's price increment
+        import math
+        price = min(0.99, math.ceil(price / inc - 1e-9) * inc)
         if len(held) >= MAX_MARKETS:
             break
         if exposure + budget > equity * MAX_EXPOSURE_FRAC:
