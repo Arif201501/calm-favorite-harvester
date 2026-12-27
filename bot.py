@@ -74,10 +74,19 @@ def call(method, path, body=None):
 
 
 def gamma_markets(limit=200):
+    import subprocess
     url = f"{GAMMA}/markets?active=true&closed=false&limit={limit}&order=volume24hr&ascending=false"
-    req = urllib.request.Request(url, headers={"User-Agent": "calm-favorite-harvester/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read().decode())
+    for attempt in range(4):
+        try:
+            out = subprocess.run(
+                ["curl", "-sS", "-m", "60", "-H",
+                 "User-Agent: calm-favorite-harvester/1.0", url],
+                capture_output=True, text=True, timeout=90).stdout
+            return json.loads(out)
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(2 * (attempt + 1))
 
 
 def instruments():
