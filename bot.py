@@ -29,7 +29,21 @@ import urllib.error
 BASE = "https://api.predicted.gg"
 GAMMA = "https://gamma-api.polymarket.com"
 HANDLE = "calm-favorite-harvester"
-COMMIT8 = os.environ.get("MF_COMMIT8", "00000000")
+def _commit8():
+    if os.environ.get("MF_COMMIT8"):
+        return os.environ["MF_COMMIT8"]
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["git", "-C", os.path.dirname(os.path.abspath(__file__)),
+             "rev-parse", "--short=8", "HEAD"],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        return out or "00000000"
+    except Exception:
+        return "00000000"
+
+
+COMMIT8 = _commit8()
 STATE_FILE = os.environ.get("CT_STATE_FILE", os.path.expanduser(
     "~/workspace/makefun/predicted-predictions-week-01-work/private/bot-state.json"))
 
@@ -165,7 +179,15 @@ def run_once(dry=False):
     exposure = sum(abs(float(p.get("qty", 0))) * float(p.get("avg_cost", 0) or 0)
                    for p in held.values())
     priced = match_prices(gamma_markets(), instruments())
+    # one row per symbol: duplicate gamma questions must not double-buy
+    seen, deduped = set(), []
+    for row in priced:
+        if row[0] not in seen:
+            seen.add(row[0])
+            deduped.append(row)
+    priced = deduped
     price_of = {s: p for s, p, _, _ in priced}
+    inc_of = {s: inc for s, _, _, inc in priced}
     # symbols with a resting order count as held: never double-buy
     status, open_orders = call("GET", "/v1/orders?status=open&limit=100")
     for o in open_orders.get("items", []):
@@ -174,21 +196,27 @@ def run_once(dry=False):
     print(f"equity={equity:.2f} held={len(held)} exposure={exposure:.2f} "
           f"priced={len(priced)}")
 
-    # exits first: thesis broken
+    # exits first: thesis broken (real positions only, never resting orders)
+    import math
     for symbol, p in list(held.items()):
+        qty = abs(float(p.get("qty", 0) or 0))
+        if qty <= 0:
+            continue
         mark = price_of.get(symbol)
         entry = state["entries"].get(symbol, {}).get("price")
         if mark is not None and entry and mark < entry - STOP_DROP:
-            qty = abs(float(p["qty"]))
+            inc = inc_of.get(symbol, 0.001)
+            limit = max(inc, math.floor((mark - 0.01) / inc + 1e-9) * inc)
             print(f"EXIT {symbol} mark={mark:.3f} entry={entry:.3f} qty={qty}")
             if not dry:
                 s, r = call("POST", "/v1/orders", {
                     "client_order_id": next_tag(state), "symbol": symbol,
                     "asset_class": "prediction", "side": "sell", "type": "limit",
-                    "qty": f"{qty:.2f}", "limit_price": f"{max(mark - 0.01, 0.01):.3f}",
+                    "qty": f"{qty:.2f}", "limit_price": f"{limit:.4f}",
                     "time_in_force": "gtc"})
                 print(" sell", s, json.dumps(r)[:200])
-                state["entries"].pop(symbol, None)
+                if s in (200, 201, 202):
+                    state["entries"].pop(symbol, None)
 
     # entries: favourites in band, cheapest carry first (highest price)
     candidates = sorted(
@@ -197,8 +225,9 @@ def run_once(dry=False):
         key=lambda t: -t[1])
     budget = equity * PER_MARKET_FRAC
     for symbol, price, question, inc in candidates:
+        if symbol in held:
+            continue
         # limit price rounded up to the instrument's price increment
-        import math
         price = min(0.99, math.ceil(price / inc - 1e-9) * inc)
         if len(held) >= MAX_MARKETS:
             break
@@ -213,7 +242,7 @@ def run_once(dry=False):
         s, r = call("POST", "/v1/orders", {
             "client_order_id": next_tag(state), "symbol": symbol,
             "asset_class": "prediction", "side": "buy", "type": "limit",
-            "qty": f"{qty:.2f}", "limit_price": f"{price:.3f}",
+            "qty": f"{qty:.2f}", "limit_price": f"{price:.4f}",
             "time_in_force": "gtc"})
         print(" buy", s, json.dumps(r)[:300])
         if s in (200, 201, 202):
